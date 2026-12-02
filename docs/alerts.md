@@ -44,6 +44,8 @@ Phase-4, issues #20–#23. Правила и политика живут в **к
 
 Команда Tauri: `ingest_alert_event(event)` → `{ matched, decision, notified, spoken, project, autofix_offer?, autofix_started? }`.
 
+События подаются автоматически (#141): ненулевой выход процесса из `list_processes`, конфликт портов из `list_ports`, `agent_failed` / `tests_failed` после failed agent run. Диагностика без gate: `test_notification` (кнопка в настройках → Уведомления). OS-уведомления идут со звуком `NSUserNotificationDefaultSoundName`.
+
 ## Автофикс по алерту (#96)
 
 При `process_exited` (код ≠ 0), `port_conflict`, `tests_failed` можно предложить или запустить агента в worktree. `agent_failed` не запускает автофикс (петля).

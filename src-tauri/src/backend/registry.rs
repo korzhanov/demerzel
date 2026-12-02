@@ -52,6 +52,13 @@ pub struct Row {
     pub paused: bool,
 }
 
+/// Ненулевой выход процесса, замеченный при `list` (для алертов #141).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NonzeroExit {
+    pub project: String,
+    pub code: i32,
+}
+
 pub struct Registry {
     next_id: u64,
     entries: BTreeMap<u64, Entry>,
@@ -60,6 +67,8 @@ pub struct Registry {
     state_path: Option<PathBuf>,
     /// Папка для логов процессов: по два файла на процесс.
     logs_dir: PathBuf,
+    /// Выходы с ненулевым кодом с последнего `list`, пока их не забрали.
+    pending_exits: Vec<NonzeroExit>,
 }
 
 impl Default for Registry {
@@ -70,6 +79,7 @@ impl Default for Registry {
             ports: super::ports::Allocator::default(),
             state_path: None,
             logs_dir: std::env::temp_dir().join("demerzel-process-logs"),
+            pending_exits: Vec::new(),
         }
     }
 }
@@ -289,14 +299,26 @@ impl Registry {
     }
 
     /// Обновляет статусы и возвращает строки для таблицы.
+    /// Ненулевые выходы копятся в `pending_exits` до `take_nonzero_exits`.
     pub fn list(&mut self) -> io::Result<Vec<Row>> {
         let live_before = self.entries.values().filter(|e| is_live(e.managed.status())).count();
         let mut rows = Vec::with_capacity(self.entries.len());
         for (id, e) in self.entries.iter_mut() {
             let was_live = is_live(e.managed.status());
             let status = e.managed.poll()?;
-            if was_live && !is_live(status) && e.finished_at.is_none() {
-                e.finished_at = Some(now_rfc3339());
+            if was_live && !is_live(status) {
+                if e.finished_at.is_none() {
+                    e.finished_at = Some(now_rfc3339());
+                }
+                // Только ненулевой Exit → алерт; Stopped (стоп из UI) и exit 0 — нет (#141).
+                if let Status::Exited(code) = status
+                    && code != 0
+                {
+                    self.pending_exits.push(NonzeroExit {
+                        project: e.project.clone(),
+                        code,
+                    });
+                }
             }
             if !is_live(status) {
                 self.ports.release(*id);
@@ -321,6 +343,11 @@ impl Registry {
             self.persist();
         }
         Ok(rows)
+    }
+
+    /// Забирает накопленные ненулевые выходы (для `ingest_alert_event`).
+    pub fn take_nonzero_exits(&mut self) -> Vec<NonzeroExit> {
+        std::mem::take(&mut self.pending_exits)
     }
 
     /// Старт с выделением порта из `orchestrator.json` (если задан `ports`).
@@ -498,6 +525,53 @@ mod tests {
         assert_eq!(rows[0].project, "api");
         let status = reg.stop(id, Duration::from_secs(2)).unwrap();
         assert_eq!(status, Some(Status::Stopped));
+        // Стоп из UI → Stopped, не Exited: алерт не копим.
+        assert!(reg.take_nonzero_exits().is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn nonzero_exit_is_queued_for_alerts() {
+        let mut reg = Registry::default();
+        let cwd = std::env::current_dir().unwrap();
+        let id = reg
+            .start("api", "sh -c 'exit 7'", &cwd, &BTreeMap::new(), None)
+            .unwrap();
+        // Ждём завершения дочернего процесса.
+        for _ in 0..50 {
+            let row = reg.list().unwrap().into_iter().find(|r| r.id == id).unwrap();
+            if matches!(row.status, Status::Exited(_)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let exits = reg.take_nonzero_exits();
+        assert_eq!(
+            exits,
+            vec![NonzeroExit {
+                project: "api".into(),
+                code: 7,
+            }]
+        );
+        assert!(reg.take_nonzero_exits().is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn zero_exit_is_not_queued_for_alerts() {
+        let mut reg = Registry::default();
+        let cwd = std::env::current_dir().unwrap();
+        let id = reg
+            .start("ok", "true", &cwd, &BTreeMap::new(), None)
+            .unwrap();
+        for _ in 0..50 {
+            let row = reg.list().unwrap().into_iter().find(|r| r.id == id).unwrap();
+            if matches!(row.status, Status::Exited(0)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(reg.take_nonzero_exits().is_empty());
     }
 
     #[test]

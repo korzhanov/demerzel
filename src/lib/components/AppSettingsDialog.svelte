@@ -399,10 +399,17 @@
     notificationBusy = true;
     notificationMessage = "";
     try {
-      const result = await invoke<{ spoken: boolean; speak_error: string | null }>("test_notification");
+      const result = await invoke<{
+        notified: boolean;
+        spoken: boolean;
+        speak_error: string | null;
+      }>("test_notification");
+      const notifyPart = result.notified
+        ? "Уведомление со звуком показано"
+        : "Уведомление не показано";
       notificationMessage = result.spoken
-        ? "Уведомление и голос запущены."
-        : `Уведомление запущено · голос: ${result.speak_error ?? "не запущен"}`;
+        ? `${notifyPart}; голос запущен.`
+        : `${notifyPart}; голос: ${result.speak_error ?? "не запущен"}. Проверьте «Системные настройки → Уведомления → Demerzel» и тихие часы.`;
     } catch (e) {
       notificationMessage = `Ошибка уведомления: ${String(e)}`;
     } finally {

@@ -81,12 +81,17 @@ impl From<DeliveryDecision> for DeliveryDecisionDto {
     }
 }
 
+/// Системный звук macOS для `tauri-plugin-notification` / `mac-notification-sys`.
+const OS_NOTIFICATION_SOUND: &str = "NSUserNotificationDefaultSoundName";
+
 fn show_os_notification(app: &tauri::AppHandle, payload: &NotifyPayload) -> Result<(), String> {
     let mut builder = app
         .notification()
         .builder()
         .title(payload.title.clone())
-        .body(payload.body.clone());
+        .body(payload.body.clone())
+        // Без sound уведомление часто «немое» (#141).
+        .sound(OS_NOTIFICATION_SOUND);
     if let Some(project) = &payload.project {
         builder = builder.extra(EXTRA_PROJECT, project);
     }
@@ -1013,11 +1018,36 @@ fn resume_process(app: tauri::AppHandle, processes: tauri::State<'_, Processes>,
 }
 
 #[tauri::command]
-fn list_processes(app: tauri::AppHandle, processes: tauri::State<'_, Processes>) -> Result<Vec<Row>, String> {
-    let mut reg = processes.0.lock().map_err(|e| e.to_string())?;
-    let rows = reg.list().map_err(|e| e.to_string())?;
-    drop(reg);
+fn list_processes(
+    app: tauri::AppHandle,
+    processes: tauri::State<'_, Processes>,
+    gate: tauri::State<'_, AlertGate>,
+    runs: tauri::State<'_, AgentRuns>,
+    limit: tauri::State<'_, AgentLimit>,
+) -> Result<Vec<Row>, String> {
+    let (rows, exits) = {
+        let mut reg = processes.0.lock().map_err(|e| e.to_string())?;
+        let rows = reg.list().map_err(|e| e.to_string())?;
+        let exits = reg.take_nonzero_exits();
+        (rows, exits)
+    };
     record_process_activities(&app, &rows)?;
+    // Доставка алертов после отпускания lock реестра (#141).
+    for exit in exits {
+        if let Err(e) = deliver_alert_event(
+            &app,
+            &gate,
+            &processes,
+            &runs,
+            &limit,
+            AlertEvent::ProcessExited {
+                project: exit.project,
+                code: exit.code,
+            },
+        ) {
+            eprintln!("[alerts] process exit ingest failed: {e}");
+        }
+    }
     Ok(rows)
 }
 
@@ -1029,7 +1059,11 @@ fn process_logs(processes: tauri::State<'_, Processes>, id: u64) -> Result<Optio
 
 #[tauri::command]
 fn list_ports(
+    app: tauri::AppHandle,
     processes: tauri::State<'_, Processes>,
+    gate: tauri::State<'_, AlertGate>,
+    runs: tauri::State<'_, AgentRuns>,
+    limit: tauri::State<'_, AgentLimit>,
     paths: Option<Vec<String>>,
 ) -> Result<Vec<backend::ports::PortRow>, String> {
     let known: Vec<PathBuf> = paths
@@ -1038,11 +1072,17 @@ fn list_ports(
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)
         .collect();
-    processes
+    let rows = processes
         .0
         .lock()
         .map_err(|e| e.to_string())?
-        .port_inventory(&known)
+        .port_inventory(&known)?;
+    for event in backend::ports::conflict_alert_events(&rows) {
+        if let Err(e) = deliver_alert_event(&app, &gate, &processes, &runs, &limit, event) {
+            eprintln!("[alerts] port conflict ingest failed: {e}");
+        }
+    }
+    Ok(rows)
 }
 
 #[tauri::command]
@@ -1318,10 +1358,11 @@ fn start_agent_run(
         let completed = reg.get(&run_id).cloned();
         drop(reg);
         drop(lim);
-        if let Some(run) = completed
-            && let Err(e) = record_agent_activity(&app_handle, &run)
-        {
-            eprintln!("[calendar] could not export agent activity: {e}");
+        if let Some(run) = completed {
+            fire_agent_run_alerts(&app_handle, &run);
+            if let Err(e) = record_agent_activity(&app_handle, &run) {
+                eprintln!("[calendar] could not export agent activity: {e}");
+            }
         }
     });
 
@@ -1377,14 +1418,29 @@ fn gather_autofix_context(
     }
 }
 
-/// Оценивает событие → gate → OS notify (#22) и `say` (#23); автофикс (#96).
-#[tauri::command]
-fn ingest_alert_event(
-    app: tauri::AppHandle,
-    gate: tauri::State<'_, AlertGate>,
-    processes: tauri::State<'_, Processes>,
-    runs: tauri::State<'_, AgentRuns>,
-    limit: tauri::State<'_, AgentLimit>,
+/// События алертов после завершения agent run (#141).
+fn alert_events_after_agent_run(run: &backend::agents::AgentRunRecord) -> Vec<AlertEvent> {
+    use backend::agents::RunStatus;
+    if run.status != RunStatus::Failed {
+        return Vec::new();
+    }
+    let tests_nonzero = run
+        .tests
+        .as_ref()
+        .is_some_and(|t| !t.skipped && t.exit_code.is_some_and(|c| c != 0));
+    vec![backend::alerts::alert_event_for_failed_agent(
+        run.id.clone(),
+        tests_nonzero,
+    )]
+}
+
+/// Доставляет алерт: gate → OS notify + say + автофикс. Без удержания чужих lock'ов снаружи.
+fn deliver_alert_event(
+    app: &tauri::AppHandle,
+    gate: &AlertGate,
+    processes: &Processes,
+    runs: &AgentRuns,
+    limit: &AgentLimit,
     event: AlertEvent,
 ) -> Result<IngestAlertResult, String> {
     use backend::agents::{AutofixMode, DEFAULT_CLAUDE_TIMEOUT, DEFAULT_OLLAMA_TIMEOUT};
@@ -1394,7 +1450,7 @@ fn ingest_alert_event(
     };
     use std::thread;
 
-    let settings = backend::settings::load(&settings_path(&app)?).map_err(|e| e.to_string())?;
+    let settings = backend::settings::load(&settings_path(app)?).map_err(|e| e.to_string())?;
     let project = notify::project_hint(&event);
     let Some(candidate) = backend::alerts::evaluate(&settings.alerts.rules, &event) else {
         return Ok(IngestAlertResult {
@@ -1412,7 +1468,7 @@ fn ingest_alert_event(
         g.decide(&candidate, Utc::now())
     };
     let notified = if let Some(payload) = notify::maybe_notify(&candidate, &decision) {
-        show_os_notification(&app, &payload)?;
+        show_os_notification(app, &payload)?;
         true
     } else {
         false
@@ -1502,10 +1558,11 @@ fn ingest_alert_event(
                             let completed = reg.get(&run_id).cloned();
                             drop(reg);
                             drop(lim);
-                            if let Some(run) = completed
-                                && let Err(e) = record_agent_activity(&app_handle, &run)
-                            {
-                                eprintln!("[calendar] could not export autofix activity: {e}");
+                            if let Some(run) = completed {
+                                fire_agent_run_alerts(&app_handle, &run);
+                                if let Err(e) = record_agent_activity(&app_handle, &run) {
+                                    eprintln!("[calendar] could not export autofix activity: {e}");
+                                }
                             }
                         });
                     }
@@ -1526,12 +1583,43 @@ fn ingest_alert_event(
     })
 }
 
+fn fire_agent_run_alerts(app: &tauri::AppHandle, run: &backend::agents::AgentRunRecord) {
+    let gate = app.state::<AlertGate>();
+    let processes = app.state::<Processes>();
+    let runs = app.state::<AgentRuns>();
+    let limit = app.state::<AgentLimit>();
+    for event in alert_events_after_agent_run(run) {
+        if let Err(e) = deliver_alert_event(app, &gate, &processes, &runs, &limit, event) {
+            eprintln!("[alerts] agent run ingest failed: {e}");
+        }
+    }
+}
+
+/// Оценивает событие → gate → OS notify (#22) и `say` (#23); автофикс (#96).
+#[tauri::command]
+fn ingest_alert_event(
+    app: tauri::AppHandle,
+    gate: tauri::State<'_, AlertGate>,
+    processes: tauri::State<'_, Processes>,
+    runs: tauri::State<'_, AgentRuns>,
+    limit: tauri::State<'_, AgentLimit>,
+    event: AlertEvent,
+) -> Result<IngestAlertResult, String> {
+    deliver_alert_event(&app, &gate, &processes, &runs, &limit, event)
+}
+
 /// Диагностическая проверка системного уведомления и macOS `say`, без gate/dedupe.
 #[tauri::command]
 fn test_notification(app: tauri::AppHandle) -> Result<NotificationTestResult, String> {
+    let voice_name = backend::settings::load(&settings_path(&app)?)
+        .ok()
+        .map(|s| s.alerts.voice.name)
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| "Milena".into());
+
     let payload = NotifyPayload {
         title: "Demerzel · Проверка уведомлений".into(),
-        body: "Если вы видите это сообщение, системные уведомления работают.".into(),
+        body: "Если вы видите и слышите это сообщение, системные уведомления работают.".into(),
         project: None,
         severity: backend::alerts::Severity::Info,
         rule_id: "notification_test".into(),
@@ -1542,8 +1630,9 @@ fn test_notification(app: tauri::AppHandle) -> Result<NotificationTestResult, St
     #[allow(clippy::needless_return)] // return нужен: на не-macOS ниже идёт другой хвост функции
     {
         use backend::speak::VoiceSpeaker;
+        let phrase = "Проверка голосовых уведомлений Demerzel.";
         return Ok(
-            match speak::SaySpeaker.speak("Milena", "Проверка голосовых уведомлений Demerzel.") {
+            match speak::SaySpeaker.speak(&voice_name, phrase) {
                 Ok(()) => NotificationTestResult {
                     notified: true,
                     spoken: true,
@@ -1643,10 +1732,11 @@ fn start_agent_from_alert(
         let completed = reg.get(&run_id).cloned();
         drop(reg);
         drop(lim);
-        if let Some(run) = completed
-            && let Err(e) = record_agent_activity(&app_handle, &run)
-        {
-            eprintln!("[calendar] could not export suggested autofix activity: {e}");
+        if let Some(run) = completed {
+            fire_agent_run_alerts(&app_handle, &run);
+            if let Err(e) = record_agent_activity(&app_handle, &run) {
+                eprintln!("[calendar] could not export suggested autofix activity: {e}");
+            }
         }
     });
     Ok(prepared)

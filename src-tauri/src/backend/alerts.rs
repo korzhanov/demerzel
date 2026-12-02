@@ -256,6 +256,15 @@ pub fn should_notify(sev: Severity) -> bool {
     matches!(sev, Severity::Important | Severity::Critical)
 }
 
+/// Событие алерта после failed agent run: ненулевые тесты → `tests_failed`, иначе `agent_failed` (#141).
+pub fn alert_event_for_failed_agent(run_id: String, tests_nonzero: bool) -> AlertEvent {
+    if tests_nonzero {
+        AlertEvent::TestsFailed { run_id }
+    } else {
+        AlertEvent::AgentFailed { run_id }
+    }
+}
+
 /// Ключ дедупа: одно и то же логическое событие схлопывается в окне.
 pub fn dedupe_key(event: &AlertEvent) -> String {
     match event {
@@ -436,6 +445,22 @@ mod tests {
         assert_eq!(c.rule_id, "port_conflict");
         assert_eq!(c.severity, Severity::Critical);
         assert!(should_speak(c.severity));
+    }
+
+    #[test]
+    fn failed_agent_maps_to_tests_or_agent_event() {
+        assert_eq!(
+            alert_event_for_failed_agent("r1".into(), true),
+            AlertEvent::TestsFailed {
+                run_id: "r1".into()
+            }
+        );
+        assert_eq!(
+            alert_event_for_failed_agent("r2".into(), false),
+            AlertEvent::AgentFailed {
+                run_id: "r2".into()
+            }
+        );
     }
 
     #[test]
