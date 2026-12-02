@@ -11,9 +11,11 @@
   import {
     shouldRestart,
     automationIsRunning,
+    automationSourceKind,
     automationStatusText,
     initialSelection,
     isChecked,
+    normalizeAgentHint,
     toggle,
   } from "$lib/automation";
   import { Button } from "$lib/components/ui/button/index.js";
@@ -165,6 +167,9 @@
 
   let view = $state<AutomationsView | null>(null);
   let selected = $state<AutomationSelection[]>([]);
+  let agentHint = $state("");
+  let hintSaved = $state(false);
+  let savingHint = $state(false);
   let error = $state("");
   let saved = $state(false);
   let saving = $state(false);
@@ -174,6 +179,7 @@
     view = null;
     error = "";
     saved = false;
+    hintSaved = false;
     invoke<AutomationsView>("load_automations", { path: p })
       .then((v) => {
         if (p !== path) return;
@@ -181,11 +187,28 @@
         restart = v.restart;
         schedules = v.schedules ?? [];
         selected = initialSelection(v);
+        agentHint = v.agent_hint ?? "";
       })
       .catch((e) => {
         if (p === path) error = String(e);
       });
   });
+
+  async function saveAgentHint() {
+    savingHint = true;
+    hintSaved = false;
+    error = "";
+    try {
+      const normalized = normalizeAgentHint(agentHint);
+      await invoke("save_agent_hint", { path, agentHint: normalized });
+      agentHint = normalized ?? "";
+      hintSaved = true;
+    } catch (e) {
+      error = String(e);
+    } finally {
+      savingHint = false;
+    }
+  }
 
   async function save() {
     saving = true;
@@ -236,6 +259,11 @@
           <label for={`auto-${item.source}-${item.name}`} class="min-w-0 flex-1 cursor-pointer">
             <span class="font-mono text-xs">{item.name}</span>
             <span class="text-xs text-muted-foreground"> · {item.source}</span>
+            {#if automationSourceKind(item.source) === "launchd" || automationSourceKind(item.source) === "cron"}
+              <span class="ml-1 rounded bg-muted px-1 py-0.5 font-mono text-[10px] text-muted-foreground"
+                >{automationSourceKind(item.source)}</span
+              >
+            {/if}
             {#if item.command}
               <span class="block truncate text-xs text-muted-foreground" title={item.command}
                 >{item.command}</span
@@ -299,5 +327,26 @@
         Перезапускать после сбоя (до {restart.max_retries} раз)
       </label>
     {/if}
+  {/if}
+  {#if view}
+    <div class="space-y-1 pt-1">
+      <label for="automation-agent-hint" class="block text-xs text-muted-foreground">
+        Подсказка агенту при сбое (<code>agent_hint</code>)
+      </label>
+      <div class="flex flex-wrap items-center gap-2">
+        <input
+          id="automation-agent-hint"
+          type="text"
+          class="h-7 min-w-[220px] flex-1 rounded border border-input bg-background px-2 font-mono text-xs text-foreground"
+          placeholder="Текст или путь к файлу, напр. AGENTS.md"
+          bind:value={agentHint}
+          oninput={() => (hintSaved = false)}
+        />
+        <Button size="sm" variant="outline" disabled={savingHint} onclick={saveAgentHint}>
+          Сохранить подсказку
+        </Button>
+        {#if hintSaved}<span class="text-xs text-muted-foreground">Сохранено</span>{/if}
+      </div>
+    </div>
   {/if}
 </div>

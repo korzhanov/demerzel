@@ -1173,6 +1173,7 @@ struct AutomationsView {
     selected: Vec<backend::config::AutomationSelection>,
     schedules: Vec<backend::config::AutomationSchedule>,
     restart: backend::config::RestartRule,
+    agent_hint: Option<String>,
 }
 
 #[tauri::command]
@@ -1188,12 +1189,14 @@ fn load_automations(path: String) -> Result<AutomationsView, String> {
         .as_ref()
         .map(|a| a.schedules.clone())
         .unwrap_or_default();
+    let agent_hint = automation.as_ref().and_then(|a| a.agent_hint.clone());
     let restart = automation.map(|a| a.restart).unwrap_or_default();
     Ok(AutomationsView {
         discovered,
         selected,
         schedules,
         restart,
+        agent_hint,
     })
 }
 
@@ -1219,6 +1222,12 @@ fn save_automation_schedule(
 #[tauri::command]
 fn save_restart_rule(path: String, rule: backend::config::RestartRule) -> Result<(), String> {
     backend::automation::save_restart_rule(std::path::Path::new(&path), &rule)
+}
+
+/// Подсказка агенту для автозадач/автофикса (`automation.agent_hint`) (#153).
+#[tauri::command]
+fn save_agent_hint(path: String, agent_hint: Option<String>) -> Result<(), String> {
+    backend::automation::save_agent_hint(std::path::Path::new(&path), agent_hint.as_deref())
 }
 
 /// Кандидаты автозадач проекта: только чтение, ничего не запускает (#153, этап A).
@@ -1846,6 +1855,7 @@ pub fn run() {
             start_automation,
             save_automation_selection,
             save_automation_schedule,
+            save_agent_hint,
             resolve_project_agent_runner,
             start_agent_from_task,
             create_project_task,

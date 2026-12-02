@@ -48,3 +48,17 @@ export function shouldRestart(status: ProcessStatus | null, attempts: number, ru
   if (typeof status === "object") return status.Exited !== 0;
   return false;
 }
+
+/** Классификация источника автозадачи для UI (#153). */
+export function automationSourceKind(source: string): "launchd" | "cron" | "manual" | "script" {
+  if (source === "launchd") return "launchd";
+  if (source === "cron") return "cron";
+  if (source === "manual") return "manual";
+  return "script";
+}
+
+/** Нормализация значения `agent_hint` перед сохранением в `orchestrator.json`. */
+export function normalizeAgentHint(raw: string): string | null {
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}

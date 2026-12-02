@@ -117,6 +117,9 @@ pub struct AutomationConfig {
     /// Правило перезапуска упавшей автозадачи (#153, этап D). По умолчанию выключено.
     #[serde(default)]
     pub restart: RestartRule,
+    /// Подсказка агенту (текст или путь к файлу относительно проекта, напр. `AGENTS.md`) (#153).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

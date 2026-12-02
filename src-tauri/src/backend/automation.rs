@@ -7,7 +7,8 @@
 use crate::backend::config::{AutomationSchedule, AutomationSelection};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// Найденная автозадача-кандидат.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,8 +34,20 @@ pub fn is_likely_automation(name: &str) -> bool {
     AUTOMATION_HINTS.iter().any(|h| n.contains(h))
 }
 
-/// Все найденные кандидаты в каталоге проекта. Отсутствующие файлы — не ошибка.
+/// Все найденные кандидаты в каталоге проекта, `~/Library/LaunchAgents` и `crontab -l`.
+/// Отсутствующие файлы и недоступные системные источники — не ошибка.
 pub fn discover(project: &Path) -> Vec<DiscoveredAutomation> {
+    let launch_dir = default_launch_agents_dir();
+    let crontab_text = read_user_crontab();
+    discover_with_sources(project, launch_dir.as_deref(), crontab_text.as_deref())
+}
+
+/// Вариант `discover` с явными источниками `launchd` и `crontab` для детерминированных тестов (#153).
+pub fn discover_with_sources(
+    project: &Path,
+    launch_agents_dir: Option<&Path>,
+    crontab_text: Option<&str>,
+) -> Vec<DiscoveredAutomation> {
     let mut out = Vec::new();
     out.extend(from_package_json(project));
     out.extend(from_pyproject(project));
@@ -44,6 +57,215 @@ pub fn discover(project: &Path) -> Vec<DiscoveredAutomation> {
             source: "auto-run.json".into(),
             name: "auto-run".into(),
             command: None,
+            likely_automation: true,
+        });
+    }
+    if let Some(dir) = launch_agents_dir {
+        out.extend(from_launch_agents(project, dir));
+    }
+    if let Some(cron) = crontab_text {
+        out.extend(from_crontab(project, cron));
+    }
+    out
+}
+
+fn default_launch_agents_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let dir = PathBuf::from(home).join("Library").join("LaunchAgents");
+    dir.is_dir().then_some(dir)
+}
+
+fn read_user_crontab() -> Option<String> {
+    let output = Command::new("crontab").arg("-l").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout).ok()
+}
+
+/// Варианты строкового представления пути проекта (оригинал и canonicalize для symlink вроде `/var` -> `/private/var`).
+fn project_path_variants(project: &Path) -> Vec<String> {
+    let mut variants = Vec::new();
+    let raw = project.to_string_lossy().trim_end_matches('/').to_string();
+    if !raw.is_empty() {
+        variants.push(raw.clone());
+    }
+    if let Ok(canon) = fs::canonicalize(project) {
+        let c = canon.to_string_lossy().trim_end_matches('/').to_string();
+        if !c.is_empty() && !variants.contains(&c) {
+            variants.push(c);
+        }
+    }
+    variants
+}
+
+/// Проверяет, что `haystack` содержит точный путь `needle` (на границе `/` или пробела/кавычки, чтобы `/app` не матчил `/app2`).
+fn contains_project_path(haystack: &str, variants: &[String]) -> bool {
+    variants.iter().any(|needle| {
+        let mut start = 0;
+        while let Some(idx) = haystack[start..].find(needle.as_str()) {
+            let abs = start + idx;
+            let before_ok = abs == 0
+                || matches!(
+                    haystack[..abs].chars().next_back(),
+                    Some(' ' | '\t' | '"' | '\'' | '=' | ':')
+                );
+            let after = abs + needle.len();
+            let after_ok = after == haystack.len()
+                || matches!(
+                    haystack[after..].chars().next(),
+                    Some('/' | ' ' | '\t' | '"' | '\'' | ';' | '&' | '|')
+                );
+            if before_ok && after_ok {
+                return true;
+            }
+            start = abs + needle.len();
+        }
+        false
+    })
+}
+
+fn parse_plist_json(file: &Path) -> Option<serde_json::Value> {
+    let out = Command::new("plutil")
+        .args(["-convert", "json", "-o", "-"])
+        .arg(file)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+fn from_launch_agents(project: &Path, launch_agents_dir: &Path) -> Vec<DiscoveredAutomation> {
+    let Ok(entries) = fs::read_dir(launch_agents_dir) else {
+        return Vec::new();
+    };
+    let variants = project_path_variants(project);
+    if variants.is_empty() {
+        return Vec::new();
+    }
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("plist"))
+        .collect();
+    files.sort();
+
+    let mut out = Vec::new();
+    for file in files {
+        let Some(doc) = parse_plist_json(&file) else {
+            continue;
+        };
+        let working_dir = doc.get("WorkingDirectory").and_then(|v| v.as_str());
+        let program = doc.get("Program").and_then(|v| v.as_str());
+        let args: Vec<String> = doc
+            .get("ProgramArguments")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let matches_wd = working_dir.is_some_and(|wd| contains_project_path(wd, &variants));
+        let matches_prog = program.is_some_and(|p| contains_project_path(p, &variants));
+        let matches_args = args.iter().any(|a| contains_project_path(a, &variants));
+        if !matches_wd && !matches_prog && !matches_args {
+            continue;
+        }
+
+        let name = doc
+            .get("Label")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .or_else(|| {
+                file.file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "launchd-job".into());
+        let command = if !args.is_empty() {
+            Some(args.join(" "))
+        } else {
+            program.map(str::to_string)
+        };
+        out.push(DiscoveredAutomation {
+            source: "launchd".into(),
+            name,
+            command,
+            likely_automation: true,
+        });
+    }
+    out
+}
+
+fn split_cron_line(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    // Переменные окружения в crontab (PATH=..., SHELL=..., MAILTO=...)
+    if let Some((head, _)) = trimmed.split_once('=') {
+        let head = head.trim();
+        if !head.is_empty() && head.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return None;
+        }
+    }
+    if trimmed.starts_with('@') {
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let sched = parts.next()?.trim();
+        let cmd = parts.next()?.trim();
+        return (!cmd.is_empty()).then_some((sched, cmd));
+    }
+    // 5 стандартных полей расписания + команда
+    let mut fields = 0usize;
+    let mut in_token = false;
+    let mut cmd_start = None;
+    for (idx, ch) in trimmed.char_indices() {
+        if ch.is_whitespace() {
+            if in_token {
+                in_token = false;
+                fields += 1;
+            }
+        } else if !in_token {
+            if fields == 5 {
+                cmd_start = Some(idx);
+                break;
+            }
+            in_token = true;
+        }
+    }
+    let start = cmd_start?;
+    let sched = trimmed[..start].trim();
+    let cmd = trimmed[start..].trim();
+    (!sched.is_empty() && !cmd.is_empty()).then_some((sched, cmd))
+}
+
+fn from_crontab(project: &Path, crontab_text: &str) -> Vec<DiscoveredAutomation> {
+    let variants = project_path_variants(project);
+    if variants.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for raw in crontab_text.lines() {
+        let Some((sched, cmd)) = split_cron_line(raw) else {
+            continue;
+        };
+        if !contains_project_path(cmd, &variants) {
+            continue;
+        }
+        // Короткое детерминированное имя для UI/orchestrator.json
+        let short_cmd: String = cmd.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+        let mut name = format!("{sched} · {short_cmd}");
+        if name.chars().count() > 56 {
+            name = name.chars().take(55).collect::<String>() + "…";
+        }
+        out.push(DiscoveredAutomation {
+            source: "cron".into(),
+            name,
+            command: Some(cmd.to_string()),
             likely_automation: true,
         });
     }
@@ -204,6 +426,75 @@ pub fn save_schedule(project: &Path, schedule: &AutomationSchedule) -> Result<()
     fs::write(&file, text + "\n").map_err(|e| e.to_string())
 }
 
+const MAX_AGENT_HINT_BYTES: usize = 8 * 1024;
+
+/// Сохраняет `automation.agent_hint` в `orchestrator.json`; пустое значение удаляет ключ (#153).
+pub fn save_agent_hint(project: &Path, agent_hint: Option<&str>) -> Result<(), String> {
+    let file = project.join("orchestrator.json");
+    let mut doc: serde_json::Value = if file.is_file() {
+        let text = fs::read_to_string(&file).map_err(|e| e.to_string())?;
+        serde_json::from_str(&text).map_err(|e| format!("orchestrator.json: {e}"))?
+    } else {
+        let name = project
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "project".into());
+        serde_json::json!({ "name": name })
+    };
+    let obj = doc
+        .as_object_mut()
+        .ok_or_else(|| "orchestrator.json: корень должен быть объектом".to_string())?;
+    let section = obj
+        .entry("automation")
+        .or_insert_with(|| serde_json::json!({}));
+    let section = section
+        .as_object_mut()
+        .ok_or_else(|| "orchestrator.json: automation должен быть объектом".to_string())?;
+    match agent_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(hint) => {
+            section.insert("agent_hint".into(), serde_json::json!(hint));
+        }
+        None => {
+            section.remove("agent_hint");
+        }
+    }
+    let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
+    fs::write(&file, text + "\n").map_err(|e| e.to_string())
+}
+
+/// Читает `automation.agent_hint` из `orchestrator.json`; если это относительный/абсолютный путь к файлу,
+/// подгружает его содержимое (с ограничением размера), иначе возвращает текст подсказки (#153).
+pub fn resolve_agent_hint(project: &Path) -> Option<String> {
+    let text = fs::read_to_string(project.join("orchestrator.json")).ok()?;
+    let doc: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let raw = doc
+        .get("automation")?
+        .get("agent_hint")?
+        .as_str()?
+        .trim()
+        .to_string();
+    if raw.is_empty() {
+        return None;
+    }
+    let candidate = Path::new(&raw);
+    let file_path = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        project.join(candidate)
+    };
+    if file_path.is_file()
+        && let Ok(content) = fs::read_to_string(&file_path)
+    {
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let body: String = trimmed.chars().take(MAX_AGENT_HINT_BYTES).collect();
+        return Some(format!("From {raw}:\n{body}"));
+    }
+    Some(raw)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,6 +624,121 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("от 1 минуты"));
+    }
+
+    #[test]
+    fn launchd_plists_matching_project_are_discovered() {
+        let proj = tmp("launchd-proj");
+        let other = tmp("launchd-other");
+        let agents = tmp("launchd-dir");
+
+        // Совпадение по WorkingDirectory
+        fs::write(
+            agents.join("com.oleg.parser.plist"),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>com.oleg.parser</string>
+<key>WorkingDirectory</key><string>{}</string>
+<key>ProgramArguments</key><array><string>/opt/homebrew/bin/bun</string><string>run</string><string>pipeline</string></array>
+</dict></plist>"#,
+                proj.display()
+            ),
+        )
+        .unwrap();
+
+        // Совпадение по ProgramArguments без WorkingDirectory
+        fs::write(
+            agents.join("com.oleg.script.plist"),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>com.oleg.script</string>
+<key>ProgramArguments</key><array><string>/bin/sh</string><string>{}/scripts/sync.sh</string></array>
+</dict></plist>"#,
+                proj.display()
+            ),
+        )
+        .unwrap();
+
+        // Чужой проект — не должен попасть
+        fs::write(
+            agents.join("com.oleg.other.plist"),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>com.oleg.other</string>
+<key>WorkingDirectory</key><string>{}</string>
+</dict></plist>"#,
+                other.display()
+            ),
+        )
+        .unwrap();
+
+        let found = discover_with_sources(&proj, Some(&agents), None);
+        let launchd: Vec<&DiscoveredAutomation> =
+            found.iter().filter(|d| d.source == "launchd").collect();
+        assert_eq!(launchd.len(), 2);
+        assert_eq!(launchd[0].name, "com.oleg.parser");
+        assert_eq!(
+            launchd[0].command.as_deref(),
+            Some("/opt/homebrew/bin/bun run pipeline")
+        );
+        assert!(launchd[0].likely_automation);
+        assert_eq!(launchd[1].name, "com.oleg.script");
+    }
+
+    #[test]
+    fn crontab_lines_matching_project_are_discovered() {
+        let proj = tmp("cron-proj");
+        let cron = format!(
+            "# comment\nPATH=/usr/bin:/bin\n*/15 * * * * cd {} && bun run pipeline\n@daily {}-other/run.sh\n0 3 * * * /bin/echo other\n@hourly {}/scripts/sync.sh --quiet\n",
+            proj.display(),
+            proj.display(),
+            proj.display()
+        );
+        let found = discover_with_sources(&proj, None, Some(&cron));
+        let crons: Vec<&DiscoveredAutomation> =
+            found.iter().filter(|d| d.source == "cron").collect();
+        assert_eq!(crons.len(), 2);
+        assert!(crons[0].command.as_deref().unwrap().contains("bun run pipeline"));
+        assert!(crons[0].likely_automation);
+        assert!(crons[1].command.as_deref().unwrap().contains("sync.sh"));
+    }
+
+    #[test]
+    fn save_and_resolve_agent_hint_supports_text_and_file() {
+        let d = tmp("hint");
+        fs::write(
+            d.join("orchestrator.json"),
+            r#"{"name":"parser","automation":{"selected":[{"source":"package.json","name":"pipeline"}]}}"#,
+        )
+        .unwrap();
+
+        save_agent_hint(&d, Some("Check logs/parser.log first")).unwrap();
+        assert_eq!(
+            resolve_agent_hint(&d).as_deref(),
+            Some("Check logs/parser.log first")
+        );
+
+        fs::write(d.join("AGENTS.md"), "# Rules\nAlways run bun test.\n").unwrap();
+        save_agent_hint(&d, Some("AGENTS.md")).unwrap();
+        let resolved = resolve_agent_hint(&d).unwrap();
+        assert!(resolved.starts_with("From AGENTS.md:\n"));
+        assert!(resolved.contains("Always run bun test."));
+
+        // Прочие поля automation сохранились
+        let v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(d.join("orchestrator.json")).unwrap())
+                .unwrap();
+        assert_eq!(v["automation"]["selected"][0]["name"], "pipeline");
+
+        // Пустая строка удаляет agent_hint
+        save_agent_hint(&d, Some("   ")).unwrap();
+        assert_eq!(resolve_agent_hint(&d), None);
     }
 }
 

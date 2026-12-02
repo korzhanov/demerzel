@@ -37,6 +37,9 @@ pub struct AlertAutofixContext {
     pub log_tail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff: Option<String>,
+    /// Подсказка агенту из `orchestrator.json` → `automation.agent_hint` (#153).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_hint: Option<String>,
 }
 
 /// Предложение «исправить» в режиме suggest (#96).
@@ -129,6 +132,11 @@ pub fn build_alert_autofix_prompt(ctx: &AlertAutofixContext) -> String {
         out.push_str("\n## Diff\n```diff\n");
         out.push_str(diff);
         out.push_str("\n```\n");
+    }
+    if let Some(hint) = ctx.agent_hint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str("\n## Agent hint\n");
+        out.push_str(hint);
+        out.push('\n');
     }
     out
 }
@@ -350,6 +358,7 @@ pub fn context_from_parts(
         .map(|l| format_log_tail(l, DEFAULT_LOG_TAIL_LINES))
         .filter(|s| !s.is_empty());
     let diff = diff.or_else(|| optional_project_diff(project_path));
+    let agent_hint = crate::backend::automation::resolve_agent_hint(project_path);
     Ok(AlertAutofixContext {
         project_path: path_s,
         project,
@@ -358,6 +367,7 @@ pub fn context_from_parts(
         command,
         log_tail,
         diff,
+        agent_hint,
     })
 }
 
@@ -452,12 +462,14 @@ mod tests {
             command: Some("bun run dev".into()),
             log_tail: Some("err| boom".into()),
             diff: Some("-a\n+b".into()),
+            agent_hint: Some("Check docs/parser.md".into()),
         };
         let p = build_alert_autofix_prompt(&ctx);
         assert!(p.contains("Auto-fix"));
         assert!(p.contains("bun run dev"));
         assert!(p.contains("err| boom"));
         assert!(p.contains("-a\n+b"));
+        assert!(p.contains("## Agent hint\nCheck docs/parser.md"));
         assert!(p.contains("human review"));
     }
 
@@ -473,6 +485,7 @@ mod tests {
             command: None,
             log_tail: None,
             diff: None,
+            agent_hint: None,
         };
         assert_eq!(
             decide_autofix(&c, Some(ctx.clone()), AutofixMode::Off),

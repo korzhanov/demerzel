@@ -2888,6 +2888,7 @@ Pages wired down:                         9000.
             command: Some("bun run dev".into()),
             log_tail: Some("err| boom".into()),
             diff: None,
+            agent_hint: None,
         });
         let mut reg = AgentRunRegistry::new();
         let mut limiter = always_free_limiter();
