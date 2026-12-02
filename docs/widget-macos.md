@@ -56,11 +56,13 @@ open /Applications/Demerzel.app
 ls /Applications/Demerzel.app/Contents/PlugIns/
 # подпись не linker-signed?
 codesign -dv --verbose=2 /Applications/Demerzel.app 2>&1 | head -20
+# зарегистрирован ли extension?
+pluginkit -m -v -A -D -p com.apple.widgetkit-extension | grep -i demerzel
 # doctor плагина
 bunx tauri-widgets doctor
 ```
 
-Перезагрузка галереи: убрать виджет → Quit Demerzel → снова open → Edit Widgets. Иногда помогает `killall WidgetKitExtensionHost` (macOS перезапустит host).
+Перезагрузка галереи: убрать виджет → Quit Demerzel → снова open → Edit Widgets. Иногда помогает `killall WidgetKitExtensionHost` (macOS перезапустит host). Альтернатива списку: открыть **WidgetKit Simulator** (`/System/Library/CoreServices/WidgetKit Simulator.app`) → в сайдбаре должен быть **Demerzel**.
 
 Данные (transport `widgetContainer`):
 
@@ -71,6 +73,24 @@ bunx tauri-widgets doctor
 ```sh
 bun run widget:preview
 ```
+
+### Проверка #116 (2026-12-02, Mac / macOS 27.3)
+
+**Было (ожидание issue):** неизвестно, появляется ли Demerzel в галерее после встраивания `TauriWidgetExtension.appex` в 0.52.0+.
+
+**Стало (факт на установленном билде):** виджет **виден** и рендерится.
+
+| Проверка | Результат |
+|---|---|
+| `/Applications/Demerzel.app` | есть, версия **0.55.43**, процесс запущен |
+| `Contents/PlugIns/TauriWidgetExtension.appex` | есть |
+| `codesign` host + appex | `adhoc` (не linker-signed), `codesign --verify` OK |
+| `pluginkit` (`com.apple.widgetkit-extension`) | `+ app.demerzel.orchestrator.widgetkit`, Display Name **Demerzel** |
+| WidgetKit Simulator → Choose a Widget | **Demerzel** в списке приложений |
+| `widget_receipt.json` | timeline render `systemLarge` / `widgetId=default` (IR отрисован) |
+| `bunx tauri-widgets doctor` | 0 errors (warnings: no Team ID / ad-hoc only) |
+
+Причина «не виден» на этой машине не воспроизведена: appex в бандле, подпись ad-hoc, extension зарегистрирован, имя в галерее есть. Если у кого-то пусто — сначала `bun run build:install` (или `widget:install` + `sign:macos`) и запуск app из `/Applications`, затем `pluginkit` и WidgetKit Simulator.
 
 ## Конфиг
 
