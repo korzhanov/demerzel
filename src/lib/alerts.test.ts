@@ -4,12 +4,14 @@ import {
   AUTOFIX_OFFER_EVENT,
   DEFAULT_VOICE_NAME,
   DEFAULT_VOICE_PHRASES,
+  OS_NOTIFICATION_SOUND,
   autofixEligibleKind,
   deliveryFlags,
   isQuietHours,
   isQuietHoursLocal,
   notifyTitle,
   parseHhMmToMinutes,
+  processExitAlertEvent,
   processIdForProject,
   renderVoicePhrase,
   severityLabel,
@@ -171,5 +173,23 @@ describe("autofixEligibleKind (#96)", () => {
     expect(autofixEligibleKind("port_conflict")).toBe(true);
     expect(autofixEligibleKind("tests_failed")).toBe(true);
     expect(autofixEligibleKind("agent_failed")).toBe(false);
+  });
+});
+
+describe("processExitAlertEvent (#141)", () => {
+  test("nonzero Exited becomes process_exited; zero and stopped skip", () => {
+    expect(processExitAlertEvent("api", { Exited: 7 })).toEqual({
+      kind: "process_exited",
+      project: "api",
+      code: 7,
+    });
+    expect(processExitAlertEvent("api", { Exited: 0 })).toBeNull();
+    expect(processExitAlertEvent("api", "Running")).toBeNull();
+    expect(processExitAlertEvent("api", "Exited(3)")).toEqual({
+      kind: "process_exited",
+      project: "api",
+      code: 3,
+    });
+    expect(OS_NOTIFICATION_SOUND).toBe("NSUserNotificationDefaultSoundName");
   });
 });

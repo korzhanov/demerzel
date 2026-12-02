@@ -229,6 +229,19 @@ pub fn inventory(
         .collect()
 }
 
+/// Уникальные порты со статусом `conflict` → события алертов (#141).
+pub fn conflict_alert_events(rows: &[PortRow]) -> Vec<crate::backend::alerts::AlertEvent> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for row in rows {
+        if row.status != "conflict" || !seen.insert(row.port) {
+            continue;
+        }
+        out.push(crate::backend::alerts::AlertEvent::PortConflict { port: row.port });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,6 +312,23 @@ mod tests {
                 command: "node".into(),
                 port: 5100
             }
+        );
+    }
+
+    #[test]
+    fn conflict_alert_events_dedupes_ports() {
+        let rows = inventory(
+            parse_lsof("p1\ncnode\nn*:5200\np2\ncother\nn*:5200\np3\ncok\nn*:5100"),
+            &BTreeMap::from([(3, (1, "api".into()))]),
+            &BTreeMap::from([("api".into(), PortRange::new(5100, 5199).unwrap())]),
+            &[],
+            &BTreeMap::new(),
+        );
+        let events = conflict_alert_events(&rows);
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0],
+            crate::backend::alerts::AlertEvent::PortConflict { port: 5200 }
         );
     }
 

@@ -185,3 +185,25 @@ export function autofixEligibleKind(
   if (kind === "process_exited") return exitCode == null || exitCode !== 0;
   return kind === "port_conflict" || kind === "tests_failed";
 }
+
+/**
+ * Ненулевой выход процесса → событие для ingest (#141).
+ * Статус с бэка: `{ Exited: n }`. Стоп из UI и exit 0 не дают алерт.
+ */
+export function processExitAlertEvent(
+  project: string,
+  status: { Exited?: number } | string | null | undefined,
+): { kind: "process_exited"; project: string; code: number } | null {
+  let code: number | null = null;
+  if (status && typeof status === "object" && typeof status.Exited === "number") {
+    code = status.Exited;
+  } else if (typeof status === "string") {
+    const m = /Exited\((-?\d+)\)/i.exec(status);
+    if (m) code = Number(m[1]);
+  }
+  if (code == null || !Number.isFinite(code) || code === 0) return null;
+  return { kind: "process_exited", project, code };
+}
+
+/** Имя системного звука macOS для плагина уведомлений (#141). */
+export const OS_NOTIFICATION_SOUND = "NSUserNotificationDefaultSoundName";
