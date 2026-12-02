@@ -323,6 +323,18 @@ impl Registry {
             if !is_live(status) {
                 self.ports.release(*id);
             }
+            // Если порт конфликтует, пытаемся переключиться на свободный.
+            if e.port.is_some() && e.managed.pid().is_some() {
+                let conflict = self
+                    .entries
+                    .values()
+                    .any(|other| other.port == e.port && other.id != *id);
+                if conflict {
+                    if let Ok(new_port) = self.switch_port(*id) {
+                        e.port = Some(new_port);
+                    }
+                }
+            }
             rows.push(Row {
                 id: *id,
                 project: e.project.clone(),
@@ -343,6 +355,50 @@ impl Registry {
             self.persist();
         }
         Ok(rows)
+    }
+
+    /// Переключает процесс на свободный порт в его диапазоне.
+    /// Если текущий порт конфликтует, освобождает его и выделяет новый.
+    /// Возвращает новый порт или ошибку, если свободных портов нет.
+    pub fn switch_port(&mut self, id: u64) -> Result<u16, String> {
+        let entry = self.entries.get(&id).ok_or_else(|| format!("process {id} not found"))?;
+        let project = &entry.project;
+        let old_port = entry.port;
+        // Освобождаем старый порт.
+        if let Some(port) = old_port {
+            self.ports.release(id);
+        }
+        // Находим диапазон портов для проекта из конфига.
+        let cfg = super::config::load_checked(&entry.path)?;
+        let range = cfg
+            .and_then(|c| c.ports)
+            .map(|p| (p.range[0], p.range[1]))
+            .unwrap_or_else(|| {
+                // Fallback: пробуем найти диапазон по зарезервированным ranges.
+                self.ports
+                    .ranges
+                    .get(project)
+                    .map(|r| (r.start, r.end))
+                    .unwrap_or_else(|| (5100, 5200))
+            });
+        let port_range = super::ports::PortRange::new(range.0, range.1)
+            .ok_or_else(|| format!("invalid port range for {project}"))?;
+        // Свободные порты: не заняты арендами и не прослушиваются ОС.
+        let occupied: BTreeSet<u16> = super::ports::listeners()?
+            .into_iter()
+            .map(|s| s.port)
+            .collect();
+        let new_port = self
+            .ports
+            .available(project, None, &occupied)?;
+        // Обновляем запись процесса с новым портом.
+        if let Some(port) = new_port {
+            if let Some(e) = self.entries.get_mut(&id) {
+                e.port = Some(port);
+                self.ports.leases.insert(port, id);
+            }
+        }
+        Ok(new_port.unwrap_or(0))
     }
 
     /// Забирает накопленные ненулевые выходы (для `ingest_alert_event`).
