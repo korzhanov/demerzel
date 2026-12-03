@@ -11,6 +11,7 @@ const view: AutomationsView = {
   selected: [],
   schedules: [],
   restart: { enabled: false, max_retries: 3 },
+  agent_hint: null,
 };
 
 describe("automation selection", () => {
@@ -45,7 +46,7 @@ describe("automation status", () => {
   });
 });
 
-import { shouldRestart } from "./automation";
+import { automationSourceKind, normalizeAgentHint, shouldRestart } from "./automation";
 describe("restart rule", () => {
   const on = { enabled: true, max_retries: 2 };
   test("выключено по умолчанию и без попыток сверх лимита", () => {
@@ -57,5 +58,17 @@ describe("restart rule", () => {
     expect(shouldRestart("Crashed", 1, on)).toBe(true);
     expect(shouldRestart({ Exited: 0 }, 0, on)).toBe(false);
     expect(shouldRestart("Running", 0, on)).toBe(false);
+  });
+});
+
+describe("source kind and agent_hint (#153)", () => {
+  test("classifies launchd, cron and script sources", () => {
+    expect(automationSourceKind("launchd")).toBe("launchd");
+    expect(automationSourceKind("cron")).toBe("cron");
+    expect(automationSourceKind("package.json")).toBe("script");
+  });
+  test("normalizes agent_hint", () => {
+    expect(normalizeAgentHint("  AGENTS.md  ")).toBe("AGENTS.md");
+    expect(normalizeAgentHint("   ")).toBeNull();
   });
 });

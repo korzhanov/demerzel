@@ -408,6 +408,7 @@ export interface AutomationsView {
   selected: AutomationSelection[];
   schedules: AutomationSchedule[];
   restart: RestartRule;
+  agent_hint: string | null;
 }
 
 export interface AutomationStatus {
