@@ -303,6 +303,10 @@ impl Registry {
     pub fn list(&mut self) -> io::Result<Vec<Row>> {
         let live_before = self.entries.values().filter(|e| is_live(e.managed.status())).count();
         let mut rows = Vec::with_capacity(self.entries.len());
+        // Снимок портов до мутации: конфликт проверяем по нему, чтобы не конфликтовать с самим собой.
+        let port_owners: Vec<(u64, Option<u16>)> =
+            self.entries.iter().map(|(k, v)| (*k, v.port)).collect();
+        let mut to_switch: Vec<u64> = Vec::new();
         for (id, e) in self.entries.iter_mut() {
             let was_live = is_live(e.managed.status());
             let status = e.managed.poll()?;
@@ -323,17 +327,12 @@ impl Registry {
             if !is_live(status) {
                 self.ports.release(*id);
             }
-            // Если порт конфликтует, пытаемся переключиться на свободный.
-            if e.port.is_some() && e.managed.pid().is_some() {
-                let conflict = self
-                    .entries
-                    .values()
-                    .any(|other| other.port == e.port && other.id != *id);
-                if conflict {
-                    if let Ok(new_port) = self.switch_port(*id) {
-                        e.port = Some(new_port);
-                    }
-                }
+            // Если порт конфликтует, переключим его после цикла (switch_port требует &mut self).
+            if e.port.is_some()
+                && e.managed.pid().is_some()
+                && port_owners.iter().any(|(oid, p)| oid != id && *p == e.port)
+            {
+                to_switch.push(*id);
             }
             rows.push(Row {
                 id: *id,
@@ -350,6 +349,13 @@ impl Registry {
                 paused: e.managed.paused(),
             });
         }
+        for id in to_switch {
+            if let (Ok(new_port), Some(row)) =
+                (self.switch_port(id), rows.iter_mut().find(|r| r.id == id))
+            {
+                row.port = Some(new_port);
+            }
+        }
         let live_after = self.entries.values().filter(|e| is_live(e.managed.status())).count();
         if live_after != live_before {
             self.persist();
@@ -365,7 +371,7 @@ impl Registry {
         let project = &entry.project;
         let old_port = entry.port;
         // Освобождаем старый порт.
-        if let Some(port) = old_port {
+        if old_port.is_some() {
             self.ports.release(id);
         }
         // Находим диапазон портов для проекта из конфига.
@@ -381,24 +387,20 @@ impl Registry {
                     .map(|r| (r.start, r.end))
                     .unwrap_or_else(|| (5100, 5200))
             });
-        let port_range = super::ports::PortRange::new(range.0, range.1)
+        let _port_range = super::ports::PortRange::new(range.0, range.1)
             .ok_or_else(|| format!("invalid port range for {project}"))?;
         // Свободные порты: не заняты арендами и не прослушиваются ОС.
         let occupied: BTreeSet<u16> = super::ports::listeners()?
             .into_iter()
             .map(|s| s.port)
             .collect();
-        let new_port = self
-            .ports
-            .available(project, None, &occupied)?;
+        let new_port = self.ports.available(project, None, &occupied)?;
         // Обновляем запись процесса с новым портом.
-        if let Some(port) = new_port {
-            if let Some(e) = self.entries.get_mut(&id) {
-                e.port = Some(port);
-                self.ports.leases.insert(port, id);
-            }
+        if let Some(e) = self.entries.get_mut(&id) {
+            e.port = Some(new_port);
         }
-        Ok(new_port.unwrap_or(0))
+        self.ports.leases.insert(new_port, id);
+        Ok(new_port)
     }
 
     /// Забирает накопленные ненулевые выходы (для `ingest_alert_event`).
