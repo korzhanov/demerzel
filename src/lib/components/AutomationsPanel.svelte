@@ -20,6 +20,7 @@
   } from "$lib/automation";
   import { Button } from "$lib/components/ui/button/index.js";
   import { Checkbox } from "$lib/components/ui/checkbox/index.js";
+  import { Badge } from "$lib/components/ui/badge/index.js";
 
   interface Props {
     path: string;
@@ -28,6 +29,9 @@
   let { path, name }: Props = $props();
 
   let statuses = $state<AutomationStatus[]>([]);
+  let portConflict = $state<{port: number, message: string} | null>(null);
+  let portSwitchSuggestion = $state<number | null>(null);
+  let lastPortCheck = $state(Date);
   let schedules = $state<AutomationSchedule[]>([]);
   let restart = $state<RestartRule>({ enabled: false, max_retries: 3 });
   // Попытки перезапуска по имени и последний обработанный запуск (не даёт повторять один и тот же сбой).
@@ -319,6 +323,7 @@
         {/each}
       </ul>
       {#if actionError}<p class="text-xs text-destructive">{actionError}</p>{/if}
+      {#if portSwitchSuggestion !== null}<p class="text-xs text-muted-foreground">💡 Предлагаю порт {portSwitchSuggestion} — свободен, можно запустить здесь</p>{/if}
       <label class="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
         <Checkbox
           checked={restart.enabled}
