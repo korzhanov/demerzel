@@ -31,7 +31,7 @@
   let statuses = $state<AutomationStatus[]>([]);
   let portConflict = $state<{port: number, message: string} | null>(null);
   let portSwitchSuggestion = $state<number | null>(null);
-  let lastPortCheck = $state(Date);
+  let lastPortCheck = $state<number>(Date.now());
   let schedules = $state<AutomationSchedule[]>([]);
   let restart = $state<RestartRule>({ enabled: false, max_retries: 3 });
   // Попытки перезапуска по имени и последний обработанный запуск (не даёт повторять один и тот же сбой).
