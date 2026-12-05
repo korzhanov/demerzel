@@ -6,6 +6,7 @@ import {
   shortProjectLabel,
   clampPortPollInterval,
   portStatusLabel,
+  suggestFreePort,
 } from "./ports";
 import type { PortRow } from "./types";
 
@@ -67,5 +68,23 @@ describe("shortProjectLabel", () => {
     expect(shortProjectLabel("/Users/oleg/code/korzhanov/bombanoid/www")).toBe("bombanoid/www");
     expect(shortProjectLabel("/a/b/")).toBe("a/b");
     expect(shortProjectLabel(null)).toBe("—");
+  });
+});
+
+describe("suggestFreePort", () => {
+  test("returns the first free port above the conflicting one", () => {
+    expect(suggestFreePort(5100, [5100, 5101])).toBe(5102);
+  });
+
+  test("skips ports already in use from the inventory", () => {
+    expect(suggestFreePort(5100, new Set([5101, 5102, 5104]))).toBe(5103);
+  });
+
+  test("returns null when no free port is within span", () => {
+    expect(suggestFreePort(5100, [5101, 5102], 2)).toBeNull();
+  });
+
+  test("never suggests a port above 65535", () => {
+    expect(suggestFreePort(65535, [])).toBeNull();
   });
 });

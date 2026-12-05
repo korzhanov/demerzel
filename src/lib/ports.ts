@@ -58,3 +58,19 @@ export function shortProjectLabel(project: string | null): string {
   const parts = project.split("/").filter(Boolean);
   return parts.slice(-2).join("/");
 }
+
+/**
+ * Свободный порт для предложения при конфликте (#191).
+ * Идёт вверх от `preferred`, пропуская занятые; null, если в пределах `span` нет свободного.
+ */
+export function suggestFreePort(
+  preferred: number,
+  usedPorts: Iterable<number>,
+  span = 50,
+): number | null {
+  const used = new Set(usedPorts);
+  for (let port = preferred + 1; port <= Math.min(65535, preferred + span); port++) {
+    if (!used.has(port)) return port;
+  }
+  return null;
+}

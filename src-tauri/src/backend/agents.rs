@@ -650,8 +650,10 @@ pub fn remove_worktree(repo: &Path, project: &str, run_id: &str) -> Result<(), S
     }
 
     // Ветка агента больше не нужна; игнор, если уже удалена.
+    // LC_ALL=C: проверка текста ошибки ниже не должна зависеть от локали git.
     let delete = Command::new("git")
         .args(["branch", "-D", &branch])
+        .env("LC_ALL", "C")
         .current_dir(repo)
         .output()
         .map_err(|e| format!("git branch -D: {e}"))?;
