@@ -74,3 +74,30 @@ export function suggestFreePort(
   }
   return null;
 }
+
+export interface PortConflictInfo {
+  port: number;
+  message: string;
+  suggestion: number | null;
+}
+
+/**
+ * Находит конфликт портов в инвентаре (с приоритетом текущего проекта) и подбирает свободный порт (#191).
+ */
+export function detectPortConflict(
+  rows: readonly PortRow[],
+  projectPath?: string,
+): PortConflictInfo | null {
+  const conflicts = rows.filter((r) => r.status === "conflict");
+  if (conflicts.length === 0) return null;
+  const hit =
+    (projectPath ? conflicts.find((r) => r.project === projectPath) : undefined) ?? conflicts[0];
+  return {
+    port: hit.port,
+    message: `Порт ${hit.port} занят (${hit.command})`,
+    suggestion: suggestFreePort(
+      hit.port,
+      rows.map((r) => r.port),
+    ),
+  };
+}

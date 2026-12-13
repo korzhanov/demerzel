@@ -6,8 +6,10 @@
     AutomationSelection,
     AutomationStatus,
     AutomationsView,
+    PortRow,
     RestartRule,
   } from "$lib/types";
+  import { detectPortConflict } from "$lib/ports";
   import {
     shouldRestart,
     automationIsRunning,
@@ -99,6 +101,24 @@
   }
   let actionError = $state("");
 
+  async function refreshPortConflict(p: string) {
+    try {
+      const rows = await invoke<PortRow[]>("list_ports", { paths: [p] });
+      if (p !== path) return;
+      lastPortCheck = Date.now();
+      const conflict = detectPortConflict(rows, p);
+      if (conflict) {
+        portConflict = { port: conflict.port, message: conflict.message };
+        portSwitchSuggestion = conflict.suggestion;
+      } else {
+        portConflict = null;
+        portSwitchSuggestion = null;
+      }
+    } catch {
+      // инвентарь портов вспомогательный; ошибку не показываем поверх списка
+    }
+  }
+
   async function refreshStatuses() {
     const p = path;
     try {
@@ -110,11 +130,14 @@
     } catch {
       // статусы — вспомогательные; ошибку показывает загрузка списка
     }
+    await refreshPortConflict(p);
   }
 
   $effect(() => {
     void path;
     statuses = [];
+    portConflict = null;
+    portSwitchSuggestion = null;
     attempts.clear();
     handled.clear();
     refreshStatuses();
@@ -230,9 +253,24 @@
 </script>
 
 <div class="space-y-2">
-  <p class="text-[11px] font-medium uppercase tracking-[0.08em] text-muted-foreground">
-    Автозадачи
-  </p>
+  <div class="flex flex-wrap items-center gap-2">
+    <p class="text-[11px] font-medium uppercase tracking-[0.08em] text-muted-foreground">
+      Автозадачи
+    </p>
+    {#if portConflict}
+      <Badge
+        variant="destructive"
+        title={`${portConflict.message} · проверено ${new Date(lastPortCheck).toLocaleTimeString("ru-RU")}`}
+      >
+        Конфликт порта {portConflict.port}
+      </Badge>
+    {/if}
+  </div>
+  {#if portSwitchSuggestion !== null}
+    <p class="text-xs text-muted-foreground">
+      💡 Предлагаю порт {portSwitchSuggestion} — свободен, можно запустить здесь
+    </p>
+  {/if}
   {#if error}
     <p class="text-xs text-destructive">{error}</p>
   {:else if !view}
@@ -323,7 +361,6 @@
         {/each}
       </ul>
       {#if actionError}<p class="text-xs text-destructive">{actionError}</p>{/if}
-      {#if portSwitchSuggestion !== null}<p class="text-xs text-muted-foreground">💡 Предлагаю порт {portSwitchSuggestion} — свободен, можно запустить здесь</p>{/if}
       <label class="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
         <Checkbox
           checked={restart.enabled}
