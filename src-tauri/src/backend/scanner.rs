@@ -198,8 +198,10 @@ mod tests {
             std::fs::create_dir_all(root.join(name)).unwrap();
             std::fs::write(root.join(name).join("package.json"), "{}").unwrap();
         }
-        let mut opts = ScanOpts::default();
-        opts.excluded = vec![root.join("skip")];
+        let opts = ScanOpts {
+            excluded: vec![root.join("skip")],
+            ..ScanOpts::default()
+        };
         let names: Vec<String> = scan_with_opts(&root, &opts)
             .unwrap()
             .into_iter()

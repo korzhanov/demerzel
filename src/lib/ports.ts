@@ -58,3 +58,46 @@ export function shortProjectLabel(project: string | null): string {
   const parts = project.split("/").filter(Boolean);
   return parts.slice(-2).join("/");
 }
+
+/**
+ * Свободный порт для предложения при конфликте (#191).
+ * Идёт вверх от `preferred`, пропуская занятые; null, если в пределах `span` нет свободного.
+ */
+export function suggestFreePort(
+  preferred: number,
+  usedPorts: Iterable<number>,
+  span = 50,
+): number | null {
+  const used = new Set(usedPorts);
+  for (let port = preferred + 1; port <= Math.min(65535, preferred + span); port++) {
+    if (!used.has(port)) return port;
+  }
+  return null;
+}
+
+export interface PortConflictInfo {
+  port: number;
+  message: string;
+  suggestion: number | null;
+}
+
+/**
+ * Находит конфликт портов в инвентаре (с приоритетом текущего проекта) и подбирает свободный порт (#191).
+ */
+export function detectPortConflict(
+  rows: readonly PortRow[],
+  projectPath?: string,
+): PortConflictInfo | null {
+  const conflicts = rows.filter((r) => r.status === "conflict");
+  if (conflicts.length === 0) return null;
+  const hit =
+    (projectPath ? conflicts.find((r) => r.project === projectPath) : undefined) ?? conflicts[0];
+  return {
+    port: hit.port,
+    message: `Порт ${hit.port} занят (${hit.command})`,
+    suggestion: suggestFreePort(
+      hit.port,
+      rows.map((r) => r.port),
+    ),
+  };
+}
