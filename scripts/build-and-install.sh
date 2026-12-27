@@ -11,10 +11,27 @@ cd "$ROOT"
 APP_SRC="$ROOT/src-tauri/target/debug/bundle/macos/Demerzel.app"
 APP_DST="/Applications/Demerzel.app"
 
+# Промежуточные файлы после успешной сборки: Xcode DerivedData виджета и Siri,
+# incremental-кэш и flycheck Cargo. Бандл уже содержит .appex, поэтому они не нужны.
+# Кэш зависимостей (target/debug/deps, build) не трогаем: без него следующая сборка полная.
+# Оставить всё: KEEP_BUILD_CACHE=1.
+cleanup_build_garbage() {
+  if [[ "${KEEP_BUILD_CACHE:-}" == "1" ]]; then
+    return 0
+  fi
+  rm -rf "$ROOT/src-tauri/macos-siri/build" "$ROOT/src-tauri/macos-widget/build"
+  rm -rf "$ROOT/src-tauri/target/debug/incremental" "$ROOT/src-tauri/target/flycheck0"
+  echo "[cleanup] промежуточные файлы сборки удалены"
+}
+
 if [[ "${1:-}" != "--install-only" ]]; then
   # Только .app: DMG для установки не нужен, а hdiutil часто не может отмонтировать образ.
   # Без подписи обновлений: приватного ключа updater'а на Mac нет.
   bun run tauri build --debug --bundles app --config '{"bundle":{"createUpdaterArtifacts":false}}'
+  # Чистим только если бандл с виджетом собрался; при ошибке логи сборки остаются для разбора.
+  if [[ -d "$APP_SRC/Contents/PlugIns/TauriWidgetExtension.appex" ]]; then
+    cleanup_build_garbage
+  fi
 fi
 
 if [[ "${NO_INSTALL:-}" == "1" ]]; then
