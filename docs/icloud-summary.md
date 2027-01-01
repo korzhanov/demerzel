@@ -56,3 +56,8 @@ Demerzel (macOS) может писать ту же сводку, что пита
 ## Модуль
 
 Чистая логика: `src-tauri/src/backend/icloud_sync.rs` (без Tauri в unit-тестах).
+
+## Статус проверки (30.12.2026, #197)
+
+- `cargo test icloud_sync`: 8/8 зелёные (запись, `Unchanged`, перезапись при изменении, отключено, нет CloudDocs, отказ от абсолютного пути, путь, дефолты).
+- Ручная проверка на iPhone (Файлы → iCloud Drive → Demerzel) и включение `icloud.enabled` на живом Mac — не выполнены, нужен Олег или QA.

@@ -243,6 +243,32 @@ mod tests {
     }
 
     #[test]
+    fn sync_overwrites_when_summary_changes() {
+        let home = std::env::temp_dir().join(format!("demerzel-icloud-overwrite-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(icloud_drive_root(&home)).unwrap();
+
+        let cfg = ICloudSyncConfig {
+            enabled: true,
+            folder: "Demerzel".into(),
+        };
+        let first = sample();
+        let r1 = sync_summary(&home, &cfg, &first).unwrap();
+        assert_eq!(r1.outcome, SyncOutcome::Written);
+
+        let mut changed = sample();
+        changed.projects[0].failing = 2;
+        changed.recompute();
+        let r2 = sync_summary(&home, &cfg, &changed).unwrap();
+        assert_eq!(r2.outcome, SyncOutcome::Written);
+        let path = PathBuf::from(r2.path.as_ref().unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), changed.to_json());
+        assert_eq!(changed.failing_total, 2);
+
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
     fn sync_errors_if_icloud_missing() {
         let home = std::env::temp_dir().join(format!("demerzel-icloud-miss-{}", std::process::id()));
         let _ = fs::remove_dir_all(&home);
